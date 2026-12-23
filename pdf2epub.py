@@ -342,6 +342,23 @@ def clean_markdown_source(raw_md: str, source_dir: Path) -> tuple[str, dict[str,
     body = re.sub(r"<br\s*>", "<br />", body, flags=re.I)
     body = re.sub(r"<hr\s*>", "<hr />", body, flags=re.I)
 
+    # Convert embedded <video> tags and .mp4 embeds into clickable links (avoids invalid XHTML & bloat)
+    body = re.sub(
+        r'<video[^>]*src="([^"]+)"[^>]*>\s*</video>',
+        lambda m: f"> **示範影片**：[觀看原文示範影片]({m.group(1)})",
+        body,
+        flags=re.I,
+    )
+    body = re.sub(
+        r"!\[([^\]]*)\]\((https?://[^\s)]+\.mp4)\)",
+        lambda m: f"> **示範影片**：[{m.group(1) or '觀看原文影片'}]({m.group(2)})",
+        body,
+        flags=re.I,
+    )
+
+    # Strip stray bare '---' lines in body so Pandoc never parses paragraphs as simple/multiline tables
+    body = "\n".join(ln for ln in body.splitlines() if ln.strip() != "---")
+
     return body, meta
 
 
@@ -413,49 +430,155 @@ def build_markdown(
     return "\n".join(parts)
 
 
-def patch_cover_metadata(epub_path: Path) -> bool:
-    """Ensure EPUB/content.opf has <meta name='cover' content='<id>' /> for Google Play Books."""
-    patched = False
+def _convert_webp_bytes(data: bytes) -> tuple[bytes, str, str]:
+    """Convert WebP bytes to an EPUB Core Media Type (PNG or JPEG)."""
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(data))
+    has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+
+    if img.width > 1600:
+        ratio = 1600 / img.width
+        img = img.resize((1600, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
+
+    if has_alpha:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), ".png", "image/png"
+
+    buf_png = io.BytesIO()
+    img.convert("RGB").save(buf_png, format="PNG", optimize=True)
+    png_bytes = buf_png.getvalue()
+    if len(png_bytes) <= 450_000:
+        return png_bytes, ".png", "image/png"
+
+    buf_jpg = io.BytesIO()
+    img.convert("RGB").save(buf_jpg, format="JPEG", quality=88, optimize=True)
+    return buf_jpg.getvalue(), ".jpg", "image/jpeg"
+
+
+def sanitize_epub_for_compatibility(epub_path: Path, patch_cover: bool = True) -> dict[str, int]:
+    """Post-process EPUB for Google Play Books / EPUB 3 compatibility:
+    - Convert image/webp assets to PNG/JPEG (EPUB Core Media Types)
+    - Normalize non-ASCII XHTML id attributes to pure ASCII (sec-001...)
+    - Strip empty <style> tags
+    - Ensure <meta name='cover' content='<id>' /> exists in content.opf
+    - Write uncompressed 'mimetype' as the first ZIP entry
+    """
+    stats = {"webp_converted": 0, "ids_normalized": 0, "cover_patched": 0}
     buf = io.BytesIO()
 
     with zipfile.ZipFile(epub_path, "r") as zin:
-        infos = zin.infolist()
-        if "EPUB/content.opf" not in zin.namelist():
-            return False
+        order = [info.filename for info in zin.infolist()]
+        files = {name: zin.read(name) for name in order}
 
-        opf_bytes = zin.read("EPUB/content.opf")
-        opf_text = opf_bytes.decode("utf-8")
+    if "EPUB/content.opf" not in files:
+        return stats
 
-        # Find cover image item id
+    # 1. Convert WebP images if any
+    webp_map: dict[str, tuple[str, str]] = {}
+    new_order: list[str] = []
+    new_files: dict[str, bytes] = {}
+    for name in order:
+        if name.startswith("EPUB/media/") and name.lower().endswith(".webp"):
+            try:
+                out_bytes, ext, mime = _convert_webp_bytes(files[name])
+                new_name = name[:-5] + ext
+                webp_map[name[len("EPUB/"):]] = (new_name[len("EPUB/"):], mime)
+                new_files[new_name] = out_bytes
+                new_order.append(new_name)
+                stats["webp_converted"] += 1
+                continue
+            except Exception as exc:
+                print(f"[WARNING] Failed to convert {name} from WebP: {exc}")
+        new_files[name] = files[name]
+        new_order.append(name)
+
+    # 2. Update OPF manifest for converted WebP & cover metadata
+    opf_text = new_files["EPUB/content.opf"].decode("utf-8")
+    for old_rel, (new_rel, new_mime) in webp_map.items():
+        old_id = Path(old_rel).stem + "_webp"
+        new_id = Path(new_rel).stem + "_" + Path(new_rel).suffix.lstrip(".")
+        opf_text = opf_text.replace(f'href="{old_rel}"', f'href="{new_rel}"')
+        opf_text = opf_text.replace(f'id="{old_id}"', f'id="{new_id}"')
+        opf_text = opf_text.replace(f'href="{new_rel}" media-type="image/webp"', f'href="{new_rel}" media-type="{new_mime}"')
+        opf_text = opf_text.replace(f'media-type="image/webp" href="{new_rel}"', f'media-type="{new_mime}" href="{new_rel}"')
+
+    if patch_cover:
         cover_id = None
         m_prop = re.search(r'<item\b[^>]*\bproperties="[^"]*\bcover-image\b[^"]*"[^>]*\bid="([^"]+)"', opf_text)
         if not m_prop:
             m_prop = re.search(r'<item\b[^>]*\bid="([^"]+)"[^>]*\bproperties="[^"]*\bcover-image\b[^"]*"', opf_text)
         if m_prop:
             cover_id = m_prop.group(1)
-
         if cover_id and not re.search(r'<meta\b[^>]*\bname="cover"', opf_text):
             meta_tag = f'    <meta name="cover" content="{cover_id}" />\n  </metadata>'
             opf_text = opf_text.replace("  </metadata>", meta_tag, 1)
-            opf_bytes = opf_text.encode("utf-8")
-            patched = True
+            stats["cover_patched"] = 1
 
+    new_files["EPUB/content.opf"] = opf_text.encode("utf-8")
+
+    # 3. Update image links, strip empty <style>, and map non-ASCII IDs in XHTML
+    id_map: dict[tuple[str, str], str] = {}
+    seq = 1
+    for name in new_order:
+        if name.endswith(".xhtml"):
+            txt = new_files[name].decode("utf-8")
+            for old_rel, (new_rel, _) in webp_map.items():
+                txt = txt.replace(f"../{old_rel}", f"../{new_rel}")
+                txt = txt.replace(old_rel, new_rel)
+            txt = re.sub(r"\s*<style>\s*</style>", "", txt)
+            for m in re.finditer(r'\bid="([^"]+)"', txt):
+                old_id = m.group(1)
+                if any(ord(c) > 127 for c in old_id):
+                    key = (name, old_id)
+                    if key not in id_map:
+                        id_map[key] = f"sec-{seq:03d}"
+                        seq += 1
+            new_files[name] = txt.encode("utf-8")
+
+    if id_map:
+        for name in new_order:
+            if name.endswith(".xhtml"):
+                txt = new_files[name].decode("utf-8")
+                for (owner_file, old_id), new_id in id_map.items():
+                    if owner_file == name:
+                        txt = txt.replace(f'id="{old_id}"', f'id="{new_id}"')
+                        txt = txt.replace(f'href="#{old_id}"', f'href="#{new_id}"')
+                    rel_owner = owner_file[len("EPUB/"):]
+                    txt = txt.replace(f'href="{rel_owner}#{old_id}"', f'href="{rel_owner}#{new_id}"')
+                    if owner_file.startswith("EPUB/text/") and name.startswith("EPUB/text/"):
+                        short = owner_file[len("EPUB/text/"):]
+                        txt = txt.replace(f'href="{short}#{old_id}"', f'href="{short}#{new_id}"')
+                new_files[name] = txt.encode("utf-8")
+
+        if "EPUB/toc.ncx" in new_files:
+            ncx = new_files["EPUB/toc.ncx"].decode("utf-8")
+            for (owner_file, old_id), new_id in id_map.items():
+                rel_owner = owner_file[len("EPUB/"):]
+                ncx = ncx.replace(f'src="{rel_owner}#{old_id}"', f'src="{rel_owner}#{new_id}"')
+            new_files["EPUB/toc.ncx"] = ncx.encode("utf-8")
+        stats["ids_normalized"] = len(id_map)
+
+    if any(stats.values()):
         with zipfile.ZipFile(buf, "w") as zout:
-            # Always write uncompressed mimetype first per EPUB OCF spec
-            zout.writestr("mimetype", zin.read("mimetype"), compress_type=zipfile.ZIP_STORED)
-            for info in infos:
-                if info.filename == "mimetype":
+            zout.writestr("mimetype", new_files["mimetype"], compress_type=zipfile.ZIP_STORED)
+            for name in new_order:
+                if name == "mimetype":
                     continue
-                data = opf_bytes if info.filename == "EPUB/content.opf" else zin.read(info.filename)
-                zout.writestr(info.filename, data, compress_type=zipfile.ZIP_DEFLATED)
-
-    if patched:
+                zout.writestr(name, new_files[name], compress_type=zipfile.ZIP_DEFLATED)
         epub_path.write_bytes(buf.getvalue())
-    return patched
+
+    return stats
+
+
+def patch_cover_metadata(epub_path: Path) -> bool:
+    """Backward-compatible wrapper that also runs EPUB compatibility sanitization."""
+    return bool(sanitize_epub_for_compatibility(epub_path, patch_cover=True)["cover_patched"])
 
 
 def validate_epub(epub_path: Path, expect_cover: bool) -> tuple[list[str], list[str]]:
-    """Validate XML well-formedness, mimetype, cover meta, and chapter sizes (<= 300 KB)."""
+    """Validate XML well-formedness, mimetype, WebP absence, fenced-div leaks, cover meta, and chapter sizes."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -465,9 +588,13 @@ def validate_epub(epub_path: Path, expect_cover: bool) -> tuple[list[str], list[
             errors.append("First ZIP entry must be uncompressed 'mimetype'")
 
         for info in infos:
+            if info.filename.lower().endswith(".webp"):
+                errors.append(f"Unsupported WebP image for EPUB 3 / Google Play Books: {info.filename}")
+
             if info.filename.endswith((".xhtml", ".opf", ".ncx", ".xml")):
+                raw = z.read(info.filename)
                 try:
-                    ET.fromstring(z.read(info.filename))
+                    ET.fromstring(raw)
                 except ET.ParseError as exc:
                     errors.append(f"{info.filename}: {exc}")
 
@@ -476,10 +603,17 @@ def validate_epub(epub_path: Path, expect_cover: bool) -> tuple[list[str], list[
                     warnings.append(
                         f"{info.filename} is {info.file_size:,} bytes (> 300 KB); consider --split-level 2"
                     )
+                txt = z.read(info.filename).decode("utf-8", errors="ignore")
+                if re.search(r":::\s*\{", txt):
+                    errors.append(f"{info.filename}: leaked raw Pandoc fenced-div marker (::: {{...}})")
+                if re.search(r"<td>\s*#{1,4}\s", txt):
+                    errors.append(f"{info.filename}: raw Markdown heading swallowed inside <td> (fake table?)")
 
-        if expect_cover and "EPUB/content.opf" in z.namelist():
+        if "EPUB/content.opf" in z.namelist():
             opf_txt = z.read("EPUB/content.opf").decode("utf-8")
-            if 'name="cover"' not in opf_txt:
+            if "image/webp" in opf_txt.lower():
+                errors.append("EPUB/content.opf declares unsupported media-type 'image/webp'")
+            if expect_cover and 'name="cover"' not in opf_txt:
                 errors.append("EPUB/content.opf missing <meta name='cover' ... />")
 
     return errors, warnings
@@ -561,6 +695,7 @@ def main() -> None:
         cmd = [
             "pandoc",
             str(md_path),
+            "--from=markdown+fenced_divs-simple_tables-multiline_tables",
             "-o",
             str(out_epub),
             "--css",
@@ -576,9 +711,12 @@ def main() -> None:
 
         subprocess.run(cmd, check=True)
 
-        if not args.no_cover:
-            if patch_cover_metadata(out_epub):
-                print("Patched EPUB/content.opf with <meta name='cover' /> for Google Play Books.")
+        san = sanitize_epub_for_compatibility(out_epub, patch_cover=not args.no_cover)
+        if san["webp_converted"] or san["ids_normalized"] or san["cover_patched"]:
+            print(
+                f"Sanitized EPUB: webp_converted={san['webp_converted']}, "
+                f"ids_normalized={san['ids_normalized']}, cover_patched={san['cover_patched']}"
+            )
 
     errors, warnings = validate_epub(out_epub, expect_cover=not args.no_cover)
     for w in warnings:
